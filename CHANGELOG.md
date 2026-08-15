@@ -4,6 +4,10 @@ All notable changes to audacity-mcp-max will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `mcp[cli]` was pinned `>=1.0.0` with no upper bound. The real MCP SDK shipped a 2.0.0 major release that moves `FastMCP` out of `mcp.server.fastmcp`, so a fresh install with no other constraint resolved to 2.0.0 and `import audacity_mcp.tools.cleanup_tools` failed outright. Pinned `<2.0.0`. (#23)
+
 ### Added
 
 - `auto_noise_reduction_tuned`: noise reduction scaled to this file's own measured noise floor, rather than a fixed amount you choose or the hardcoded 6-12 dB every `auto_cleanup_*` pipeline already applies regardless of how noisy the file actually is. A floor at or below -60 dB (ACX's own clean bar) gets no reduction at all; a floor at -20 dB or noisier gets the full default 20 dB, the same artifact-risk line `noise_reduction`'s docstring already warns not to cross; everything between is scaled linearly. `max_reduction_db` lets a caller deliberately allow more on a genuinely extreme recording. Ships as a standalone tool rather than retrofitting the six existing pipelines' fixed presets — `auto_master_music`'s gentler 6 dB default, for one, is a stylistic choice for produced music, not a noise-floor read. Works without the measurement extra, since `noise_floor_db` doesn't depend on it. Refuses outright if the noise floor could not be measured (an empty or unreadable export). (#24)
