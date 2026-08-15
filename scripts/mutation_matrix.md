@@ -243,3 +243,21 @@ signal at the mutated code's unclamped, unsafe `LUFSLevel`, so the failure
 comes from the signal genuinely reading a true peak near -5 dBTP against a
 -18.3 dBTP ceiling, not from an assertion that only checks the fixture agreed
 with itself.
+
+### Sixth pass: `auto_noise_reduction_tuned`
+
+One row, against a baseline of 413 passed, 4 skipped (398 after the fifth
+pass, plus this pass's 15 new tests). Same shape as the fifth pass: the line the
+tool exists for is the ceiling clamp, since without it a noisy-enough file
+would push `Reduction` straight past 20 dB - the exact artifact-risk line
+`noise_reduction`'s own docstring warns about - with no override requested.
+
+| Rule | Mutation | Verdict | Test that caught it |
+|------|----------|---------|---------------------|
+| The reduction never exceeds `max_reduction_db` | `_tuned_reduction_db` returns `max(0.0, raw)`, dropping `min(max_reduction_db, raw)` | guarded (3) | `TestTunedReductionDb::test_beyond_very_noisy_stays_at_the_default_ceiling`, `::test_an_explicit_lower_ceiling_is_honored`, `TestFullPipeline::test_an_explicit_ceiling_is_respected` |
+
+The full-pipeline test failed independently of the pure-math tests, on real
+synthesized audio going through measurement, job creation, and the tuned
+pipeline end to end - not just a readback of the fixture's own request, since
+`chosen_reduction_db` is computed by the mutated function itself and reported
+straight into the result.

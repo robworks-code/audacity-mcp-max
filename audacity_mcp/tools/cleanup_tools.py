@@ -78,6 +78,31 @@ def _achievable_gain_db(
     return min(required, headroom)
 
 
+# The two anchors this scales between: ACX's own "clean" noise-floor
+# requirement (measurement.targets.SPECS["audiobook_mastering"].noise_floor_max)
+# and the "VERY NOISY" cutoff auto_analyze_audio's SNR advice already uses.
+# Both were already load-bearing numbers in this codebase before this function
+# existed - reusing them is what keeps this anchored to something real rather
+# than an invented curve.
+_NOISE_FLOOR_CLEAN_DB = -60.0
+_NOISE_FLOOR_VERY_NOISY_DB = -20.0
+_NOISE_REDUCTION_DEFAULT_CEILING_DB = 20.0  # noise_reduction's own artifact-risk line
+
+
+def _tuned_reduction_db(noise_floor_db: float, max_reduction_db: float = 20.0) -> float:
+    """The Reduction (dB) to ask NoiseReduction for, given a measured floor.
+
+    Linear between the two anchors above: 0 dB at a floor already at or below
+    -60, 20 dB at -20 and beyond. The final clamp uses max_reduction_db, not a
+    hardcoded 20, so a caller can deliberately push past the default ceiling
+    for a genuinely extreme file - but the mapping itself never drifts past 20
+    on its own, the same restraint noise_reduction's own docstring asks for.
+    """
+    span = _NOISE_FLOOR_VERY_NOISY_DB - _NOISE_FLOOR_CLEAN_DB
+    raw = (noise_floor_db - _NOISE_FLOOR_CLEAN_DB) / span * _NOISE_REDUCTION_DEFAULT_CEILING_DB
+    return round(max(0.0, min(max_reduction_db, raw)), 1)
+
+
 def register(mcp: FastMCP):
     from audacity_mcp.main import client
 
@@ -1677,3 +1702,81 @@ def register(mcp: FastMCP):
         coro = _loudness_target_pipeline(job, lufs_target, true_peak_ceiling_dbtp)
         await asyncio.sleep(0)
         return _start_background(job_id, job, coro, "Loudness Target")
+
+    # ── auto_noise_reduction_tuned (safe noise-floor targeting) ────────
+
+    async def _noise_reduction_tuned_pipeline(job: dict, max_reduction_db: float):
+        try:
+            await _begin_pipeline(job)  # verify=True always, so this measures "before"
+            before = job["measurement"]["before"]
+
+            details = {"max_reduction_db": max_reduction_db}
+
+            if before is None:
+                job["steps_failed"].append(
+                    "noise reduction tuned: refused — could not measure the "
+                    "audio before applying anything"
+                )
+                await _complete_job(job, "Noise Reduction (Tuned)", details)
+                return
+
+            noise_floor_db = before.get("noise_floor_db")
+            if noise_floor_db is None:
+                job["steps_failed"].append(
+                    "noise reduction tuned: refused — noise floor was not "
+                    "measured (an empty or unreadable export)"
+                )
+                await _complete_job(job, "Noise Reduction (Tuned)", details)
+                return
+
+            reduction_db = _tuned_reduction_db(noise_floor_db, max_reduction_db)
+            details.update({
+                "measured_noise_floor_db": noise_floor_db,
+                "chosen_reduction_db": reduction_db,
+            })
+
+            if reduction_db <= 0.0:
+                job["steps_applied"].append(
+                    f"noise floor already clean ({noise_floor_db} dB) — no "
+                    "reduction applied"
+                )
+            else:
+                await _noise_reduction_step(
+                    job, reduction_db=reduction_db, sensitivity=6, smoothing=3
+                )
+
+            await _complete_job(job, "Noise Reduction (Tuned)", details)
+        except Exception as e:
+            job["status"] = "error"
+            job["error"] = str(e)
+
+    @mcp.tool()
+    async def auto_noise_reduction_tuned(max_reduction_db: float = 20.0) -> dict:
+        """Apply noise reduction tuned to this file's own measured noise floor.
+        Runs in background — returns a job_id immediately. Use check_pipeline_status to monitor.
+
+        Unlike noise_reduction (which takes a fixed amount you choose) or the auto_
+        pipelines (which each use a hardcoded amount regardless of the file), this
+        measures the noise floor first and scales the reduction to it: a floor at or
+        below -60 dB (ACX's own "clean" bar) gets no reduction at all, a floor at -20
+        dB or noisier gets the full default 20 dB, and everything between is scaled
+        linearly. 20 dB is the same line noise_reduction's own docstring warns not to
+        cross without accepting audible artifact risk — pass a higher max_reduction_db
+        to deliberately allow more on a genuinely extreme recording.
+
+        Args:
+            max_reduction_db: Ceiling for the chosen reduction, in dB (0-48). Default: 20.0
+        DO NOT call this again if a pipeline is already running — use check_pipeline_status instead.
+        """
+        if not 0.0 <= max_reduction_db <= 48.0:
+            raise AudacityMCPError(
+                ErrorCode.VALUE_OUT_OF_RANGE, "max_reduction_db must be 0 to 48"
+            )
+
+        job_id, job, conflict = await _create_job("noise_reduction_tuned", verify=True)
+        if job is None:
+            return conflict
+
+        coro = _noise_reduction_tuned_pipeline(job, max_reduction_db)
+        await asyncio.sleep(0)
+        return _start_background(job_id, job, coro, "Noise Reduction (Tuned)")
