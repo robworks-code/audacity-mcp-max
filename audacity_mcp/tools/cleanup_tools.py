@@ -51,6 +51,33 @@ def _temp_wav_path() -> str:
     return os.path.join(tempfile.gettempdir(), f"audacity_mcp_analyze_{uuid.uuid4().hex[:8]}.wav")
 
 
+# Below this, a requested change is not worth an effect call - matches
+# measurement.report._SIGNIFICANT_CHANGE["lufs"], the threshold that already
+# decides whether a before/after pair counts as "moved".
+_LOUDNESS_TARGET_TOLERANCE_DB = 0.1
+
+
+def _achievable_gain_db(
+    current_lufs: float, current_true_peak_dbtp: float,
+    target_lufs: float, ceiling_dbtp: float,
+) -> float:
+    """The gain (dB) that reaches target_lufs without crossing ceiling_dbtp.
+
+    LoudnessNormalization applies one uniform gain, so LUFS and true peak move
+    by the same amount - there is nothing to iterate, only the binding
+    constraint to find. A reduction always passes through unchanged (it can
+    only help true peak too); a boost is capped at whatever headroom the
+    ceiling leaves, even when that falls short of the requested target. The
+    same min() also covers a source that is already over the ceiling before
+    this runs: closing that gap can demand a bigger cut than the LUFS target
+    alone asks for, and the ceiling wins because it is the constraint that
+    must never be crossed.
+    """
+    required = target_lufs - current_lufs
+    headroom = ceiling_dbtp - current_true_peak_dbtp
+    return min(required, headroom)
+
+
 def register(mcp: FastMCP):
     from audacity_mcp.main import client
 
@@ -335,14 +362,15 @@ def register(mcp: FastMCP):
     async def _loudness_step(job: dict, peak_target: float = -3.0):
         """Safe final loudness step — peak normalize only, NO LUFS.
 
-        LUFS normalization is too dangerous as an automated step because:
+        An unguarded LUFS boost is too dangerous for this in-pipeline step:
         - It can boost by 10-20dB on quiet/badly recorded audio
-        - Audacity's Limiter resets changes via pipe so we can't catch peaks after
         - Peak level doesn't predict how much LUFS will boost (they measure different things)
+        - This step runs with no per-call target or ceiling to check the result against
 
         Instead: measure current peaks, only REDUCE if too hot. Never boost.
-        The user can manually apply LUFS via the loudness_normalize tool after
-        checking the results.
+        auto_loudness_target is the guarded way to reach an LUFS target — it
+        measures true peak first and caps the boost at a ceiling instead of
+        applying whatever gain the target demands.
         """
         await asyncio.sleep(1.0)  # Extra delay to let prior effects settle
 
@@ -617,6 +645,10 @@ def register(mcp: FastMCP):
         dual_mono: bool = True,
     ) -> dict:
         """Normalize audio to a target perceived loudness in LUFS.
+
+        Prefer auto_loudness_target for most uses — it does the same thing but
+        measures true peak first and caps the boost at a ceiling, instead of
+        applying whatever gain hits the target regardless of the result.
 
         DANGER — READ BEFORE USING:
         This tool can DESTROY audio if used incorrectly. It boosts OR reduces audio to hit
@@ -1536,3 +1568,112 @@ def register(mcp: FastMCP):
         coro = _lofi_pipeline(job, p)
         await asyncio.sleep(0)
         return _start_background(job_id, job, coro, f"Lo-Fi Effect ({p['label']})")
+
+    # ── auto_loudness_target (safe LUFS targeting) ────────────────────
+
+    async def _loudness_target_pipeline(
+        job: dict, lufs_target: float, true_peak_ceiling_dbtp: float
+    ):
+        try:
+            await _begin_pipeline(job)  # verify=True always, so this measures "before"
+            before = job["measurement"]["before"]
+
+            details = {
+                "requested_lufs": lufs_target,
+                "true_peak_ceiling_dbtp": true_peak_ceiling_dbtp,
+            }
+
+            if before is None:
+                job["steps_failed"].append(
+                    "loudness target: refused — could not measure the audio "
+                    "before applying anything"
+                )
+                await _complete_job(job, "Loudness Target", details)
+                return
+
+            current_lufs = before.get("lufs")
+            current_peak = before.get("true_peak_dbtp")
+            if current_lufs is None or current_peak is None:
+                reason = (
+                    before.get("unavailable", {}).get("lufs")
+                    or before.get("unavailable", {}).get("true_peak")
+                    or "LUFS or true peak was not measured"
+                )
+                job["steps_failed"].append(
+                    f"loudness target: refused — {reason}. Boosting without a "
+                    "true-peak reading is exactly what this tool exists to "
+                    "avoid."
+                )
+                await _complete_job(job, "Loudness Target", details)
+                return
+
+            gain = _achievable_gain_db(
+                current_lufs, current_peak, lufs_target, true_peak_ceiling_dbtp
+            )
+            achievable_lufs = current_lufs + gain
+            required = lufs_target - current_lufs
+            ceiling_bound = gain < required - _LOUDNESS_TARGET_TOLERANCE_DB
+            details.update({
+                "achievable_lufs": round(achievable_lufs, 2),
+                "ceiling_bound": ceiling_bound,
+                "shortfall_db": round(required - gain, 2) if ceiling_bound else 0.0,
+            })
+
+            if abs(gain) < _LOUDNESS_TARGET_TOLERANCE_DB:
+                job["steps_applied"].append(
+                    f"already at target ({current_lufs} LUFS, target "
+                    f"{lufs_target}) — no change needed"
+                )
+            else:
+                await _select_all()
+                await _run_pipeline_step(
+                    job, f"loudness normalize to {round(achievable_lufs, 1)} LUFS",
+                    client.execute_long(
+                        "LoudnessNormalization", NormalizeTo=0,
+                        StereoIndependent=False, LUFSLevel=achievable_lufs,
+                        DualMono=True,
+                    ),
+                )
+
+            await _complete_job(job, "Loudness Target", details)
+        except Exception as e:
+            job["status"] = "error"
+            job["error"] = str(e)
+
+    @mcp.tool()
+    async def auto_loudness_target(
+        lufs_target: float = -16.0,
+        true_peak_ceiling_dbtp: float = -1.0,
+    ) -> dict:
+        """Safely move toward a target loudness, without ever crossing a true-peak ceiling.
+        Runs in background — returns a job_id immediately. Use check_pipeline_status to monitor.
+
+        Unlike loudness_normalize, this never applies an unguarded boost: it measures
+        LUFS and true peak first, computes the gain that reaches the target, and caps
+        that gain at whatever headroom the ceiling allows. A reduction always goes
+        through. A boost that would cross the ceiling is capped there instead — the
+        report says by how much the result fell short, rather than clipping the file
+        or silently doing nothing. Refuses outright (no effect applied) if LUFS or
+        true peak could not be measured (e.g. the measurement extra is not installed).
+
+        Args:
+            lufs_target: Target integrated loudness in LUFS (-50 to -5). Default: -16.0
+                (podcast/broadcast). -14 for streaming, -11 for loud masters.
+            true_peak_ceiling_dbtp: Maximum true peak in dBTP (-24.0 to -0.1).
+                Default: -1.0, the same ceiling the limiter tool defaults to.
+        DO NOT call this again if a pipeline is already running — use check_pipeline_status instead.
+        """
+        if not -50 <= lufs_target <= -5:
+            raise AudacityMCPError(ErrorCode.VALUE_OUT_OF_RANGE, "lufs_target must be -50 to -5")
+        if not -24.0 <= true_peak_ceiling_dbtp <= -0.1:
+            raise AudacityMCPError(
+                ErrorCode.VALUE_OUT_OF_RANGE, "true_peak_ceiling_dbtp must be -24.0 to -0.1"
+            )
+
+        job_id, job, conflict = await _create_job("loudness_target", verify=True)
+        if job is None:
+            return conflict
+
+        coro = _loudness_target_pipeline(job, lufs_target, true_peak_ceiling_dbtp)
+        await asyncio.sleep(0)
+        return _start_background(job_id, job, coro, "Loudness Target")

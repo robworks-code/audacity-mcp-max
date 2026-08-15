@@ -72,7 +72,7 @@ class TestCheckTargets:
         is off. This sentence is the product of the milestone."""
         spec = targets.SPECS["podcast_cleanup"]
         result = check_targets(measurement(lufs=-21.3), spec)
-        assert "loudness_normalize" in result["lufs"]["advice"]
+        assert "auto_loudness_target" in result["lufs"]["advice"]
 
     def test_unmeasurable_is_unknown_not_missed(self):
         """Without the extra there is no LUFS. Calling that a missed target

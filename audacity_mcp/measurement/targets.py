@@ -5,6 +5,8 @@ only and never boosts, because a blind LUFS boost on quiet material can add
 20-30 dB and destroy the file. So a podcast run routinely lands short of -16
 LUFS, and the honest report is "here is how far off, here is what closes it" -
 not a pass/fail verdict on a pipeline that never promised to get there.
+Closing that gap is auto_loudness_target's job, not this one's: it boosts
+guarded by a true-peak ceiling instead of blind.
 """
 from dataclasses import dataclass
 
@@ -21,8 +23,9 @@ class TargetSpec:
 
 
 _SPEECH_ADVICE = (
-    "run loudness_normalize(-16) to close the gap, then re-check - it boosts as "
-    "well as reduces, so only use it on audio with healthy levels"
+    "run auto_loudness_target(-16) to close the gap - it boosts as well as "
+    "reduces, but caps the boost at the true-peak ceiling instead of chasing "
+    "the target blind"
 )
 
 _SPEECH = TargetSpec(
@@ -37,8 +40,8 @@ def _music(label: str, low: float, high: float) -> TargetSpec:
     return TargetSpec(
         label=label,
         advice=(
-            f"run loudness_normalize({round((low + high) / 2)}) to reach the "
-            f"{label} range, then check true peak stays at or below -1 dBTP"
+            f"run auto_loudness_target({round((low + high) / 2)}) to reach the "
+            f"{label} range without crossing -1 dBTP"
         ),
         lufs_range=(low, high),
         true_peak_max=-1.0,

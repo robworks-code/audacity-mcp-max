@@ -218,3 +218,28 @@ anywhere, while a shared carry-over invents a click every second.
 
 The lesson each of these three encodes is the same one: the mutation is what
 tells you whether a test tests what its name says.
+
+### Fifth pass: `auto_loudness_target`
+
+One row, against a baseline of 398 passed, 4 skipped. This is the line the
+whole tool exists for: without it, a boost would chase the requested LUFS
+target with no regard for the true-peak ceiling, which is the exact failure
+`loudness_normalize`'s own DANGER docstring describes.
+
+| Rule | Mutation | Verdict | Test that caught it |
+|------|----------|---------|---------------------|
+| A boost is capped at the ceiling's headroom | `_achievable_gain_db` returns `required`, dropping `min(required, headroom)` | guarded (3) | `TestAchievableGainDb::test_boost_clamped_by_ceiling`, `::test_ceiling_forces_extra_reduction_beyond_the_lufs_target`, `TestFullPipeline::test_boost_clamped_by_ceiling_stops_short_and_says_so` |
+
+The integration test's `after["true_peak_dbtp"]` assertion looked, before
+mutating, like it might only be reading back the fixture's own echo of the
+requested `LUFSLevel` rather than an independent consequence of it - the
+fixture models a uniform gain as `state["db"] = params["LUFSLevel"]`, so a
+correct and a mutated pipeline both simply *ask* Audacity for a different
+level, and the concern was that the fixture would report back whatever it was
+asked for either way. Isolating the assertion (running it with the
+`ceiling_bound`/`shortfall_db` checks removed) confirmed it fails independently
+and for the right reason: it re-exports and re-measures a real synthesized
+signal at the mutated code's unclamped, unsafe `LUFSLevel`, so the failure
+comes from the signal genuinely reading a true peak near -5 dBTP against a
+-18.3 dBTP ceiling, not from an assertion that only checks the fixture agreed
+with itself.
